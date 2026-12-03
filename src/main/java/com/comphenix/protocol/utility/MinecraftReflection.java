@@ -656,8 +656,18 @@ public final class MinecraftReflection {
         return getOptionalNMS("network.protocol.game.ClientboundBundlePacket", "ClientboundBundlePacket");
     }
 
+    // the bundle packet class once found: isBundlePacket runs for every packet sent
+    private static volatile Optional<Class<?>> packedBundlePacketClass;
+
     public static boolean isBundlePacket(Class<?> packetClass) {
-        return Optionals.Equals(getPackedBundlePacketClass(), packetClass);
+        Optional<Class<?>> bundleClass = packedBundlePacketClass;
+        if (bundleClass == null) {
+            bundleClass = getPackedBundlePacketClass();
+            if (bundleClass.isPresent()) {
+                packedBundlePacketClass = bundleClass;
+            }
+        }
+        return Optionals.Equals(bundleClass, packetClass);
     }
 
     public static boolean isBundleDelimiter(Class<?> packetClass) {

@@ -110,6 +110,10 @@ public class NettyChannelInjector implements Injector {
     // lazy initialized fields, if we don't need them we don't bother about them
     private volatile InboundProtocolReader inboundProtocolReader;
 
+    // the de-/encoder context last read for each direction and its protocol (see getCurrentProtocol)
+    private volatile ProtocolSlot outboundProtocol;
+    private volatile ProtocolSlot inboundProtocol;
+
     public NettyChannelInjector(
             Player player,
             Object networkManager,
@@ -347,7 +351,46 @@ public class NettyChannelInjector implements Injector {
 
     @Override
     public Protocol getCurrentProtocol(PacketType.Sender sender) {
-        return ChannelProtocolUtil.PROTOCOL_RESOLVER.apply(this.channel, sender);
+        ChannelProtocolUtil.Post1_20_5WrappedResolver resolver = ChannelProtocolUtil.HANDLER_RESOLVER;
+        if (resolver == null) {
+            return ChannelProtocolUtil.PROTOCOL_RESOLVER.apply(this.channel, sender);
+        }
+
+        // Since 1.20.5 the protocol is a final field of the de-/encoder, and the server puts a new handler in the
+        // pipeline when the protocol changes. While the handler found last is still there (its context not removed),
+        // its protocol is the current one: the pipeline is not searched again at every packet.
+        boolean outbound = sender == PacketType.Sender.SERVER;
+        ProtocolSlot slot = outbound ? this.outboundProtocol : this.inboundProtocol;
+        if (slot != null && !slot.context.isRemoved()) {
+            return slot.protocol;
+        }
+
+        ChannelHandlerContext context = resolver.context(this.channel, sender);
+        if (context == null) {
+            return Protocol.fromVanilla(null);
+        }
+
+        Protocol protocol = Protocol.fromVanilla((Enum<?>) resolver.protocol(context, sender));
+        if (outbound) {
+            this.outboundProtocol = new ProtocolSlot(context, protocol);
+        } else {
+            this.inboundProtocol = new ProtocolSlot(context, protocol);
+        }
+        return protocol;
+    }
+
+    /**
+     * A de-/encoder context of the channel and the protocol its handler holds.
+     */
+    private static final class ProtocolSlot {
+
+        final ChannelHandlerContext context;
+        final Protocol protocol;
+
+        ProtocolSlot(ChannelHandlerContext context, Protocol protocol) {
+            this.context = context;
+            this.protocol = protocol;
+        }
     }
 
     @Override
@@ -557,6 +600,12 @@ public class NettyChannelInjector implements Injector {
             return action;
         }
 
+        // a bundle is posted to the listeners of the bundle, then to those of each packet in it: when there are none,
+        // it goes as it is, without an event for it and for each of its packets
+        if (marker == null && packetType == PacketType.Play.Server.BUNDLE && this.isUnlistenedBundle(packet, protocol)) {
+            return action;
+        }
+
         // ensure that we are on the main thread if we need to
         if (this.listenerManager.hasMainThreadListener(packetType) && !Bukkit.isPrimaryThread()) {
             // not on the main thread but we are required to be - re-schedule the packet on the main thread
@@ -593,6 +642,58 @@ public class NettyChannelInjector implements Injector {
 
         // return null if the event was cancelled to schedule a no-op event
         return null;
+    }
+
+    /**
+     * Whether no listener, synchronous or asynchronous, would see a bundle or any packet in it. An asynchronous
+     * listener registers a listener of its types too, so the outbound listener types tell it all. False when a packet
+     * of the bundle cannot be told apart: the bundle then takes the usual path.
+     */
+    private boolean isUnlistenedBundle(Object bundle, PacketType.Protocol protocol) {
+        if (this.listenerManager.hasOutboundListener(PacketType.Play.Server.BUNDLE)) {
+            return false;
+        }
+
+        Iterable<?> packets = bundledPackets(bundle);
+        if (packets == null) {
+            return false;
+        }
+
+        for (Object packet : packets) {
+            if (packet == null) {
+                return false;
+            }
+            PacketType type = PacketRegistry.getPacketType(protocol, packet.getClass());
+            if (type == null || this.listenerManager.hasOutboundListener(type)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // the field of a bundle packet holding its packets, found once
+    private static volatile FieldAccessor bundlePacketsAccessor;
+
+    private static Iterable<?> bundledPackets(Object bundle) {
+        FieldAccessor accessor = bundlePacketsAccessor;
+        if (accessor == null) {
+            Field packetsField = null;
+            for (Class<?> type = bundle.getClass(); type != null && packetsField == null; type = type.getSuperclass()) {
+                for (Field field : type.getDeclaredFields()) {
+                    if (!Modifier.isStatic(field.getModifiers()) && Iterable.class.isAssignableFrom(field.getType())) {
+                        packetsField = field;
+                        break;
+                    }
+                }
+            }
+            if (packetsField == null) {
+                return null;
+            }
+            accessor = Accessors.getFieldAccessor(packetsField);
+            bundlePacketsAccessor = accessor;
+        }
+        Object packets = accessor.get(bundle);
+        return packets instanceof Iterable<?> iterable ? iterable : null;
     }
 
     @SuppressWarnings("unchecked")
